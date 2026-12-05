@@ -77,7 +77,7 @@ jobs:
           API="https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/jobs?per_page=100"
           LAST=""
 
-          DL="https://sourceforge.net/projects/dirty-project/files/Reforge-Kernel/${BUILD_TIME}/"
+          DL="${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}#artifacts"
 
           duration() {
             local s="$1"
@@ -237,8 +237,6 @@ jobs:
     env:
       KBUILD_BUILD_USER: Manipulator
       KBUILD_BUILD_HOST: LineageOS
-      SOURCEFORGE_PROJECT: ${{ secrets.SOURCEFORGE_PROJECT }}
-      SOURCEFORGE_USERNAME: ${{ secrets.SOURCEFORGE_USERNAME }}
       BUILD_TIME: ${{ needs.tracker.outputs.build_time }}
 
     steps:
@@ -254,15 +252,6 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y bc bison cpio flex aria2 lz4 libssl-dev patchelf rsync openssh-client zip unzip
-
-      - name: 🔐 Setup SourceForge SSH
-        env:
-          SOURCEFORGE_SSH_KEY: ${{ secrets.SOURCEFORGE_SSH_KEY }}
-        run: |
-          mkdir -p ~/.ssh
-          printf '%s\n' "$SOURCEFORGE_SSH_KEY" > ~/.ssh/sourceforge_actions
-          chmod 600 ~/.ssh/sourceforge_actions
-          ssh-keyscan -H frs.sourceforge.net >> ~/.ssh/known_hosts
 
       - name: ⚙️ Setup Neutron Clang
         run: |
@@ -364,25 +353,6 @@ jobs:
         with:
           name: configs-${{ matrix.build_type }}-${{ env.BUILD_TIME }}
           path: out/sweet_defconfig.txt
-
-      - name: 🚀 Upload ZIP to SourceForge
-        run: |
-          BASE="/home/frs/project/${SOURCEFORGE_PROJECT}/Reforge-Kernel"
-          PATH_SF="${BASE}/${BUILD_TIME}"
-
-          sftp -i ~/.ssh/sourceforge_actions -oBatchMode=yes -oStrictHostKeyChecking=yes \
-            "${SOURCEFORGE_USERNAME}@frs.sourceforge.net" <<EOF
-          -mkdir ${BASE}
-          -mkdir ${PATH_SF}
-          bye
-          EOF
-
-          sftp -i ~/.ssh/sourceforge_actions -oBatchMode=yes -oStrictHostKeyChecking=yes \
-            "${SOURCEFORGE_USERNAME}@frs.sourceforge.net" <<EOF
-          cd ${PATH_SF}
-          put ${ZIP_NAME}
-          bye
-          EOF
 
   final:
     name: Final
