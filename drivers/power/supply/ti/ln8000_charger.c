@@ -951,9 +951,9 @@ static int ln8000_charger_get_property(struct power_supply *psy,
             ln_info("ti_reg_status: intavl=0x%x\n", val->intval);
         }
         break;
-    case POWER_SUPPLY_PROP_MODEL_NAME:
-        val->strval = "bq2597x-standalone";
-        break;
+	case POWER_SUPPLY_PROP_MODEL_NAME:
+		val->strval = "ln8000";
+		break;
     default:
         return -EINVAL;
     }

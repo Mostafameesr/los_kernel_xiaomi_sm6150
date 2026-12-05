@@ -46,7 +46,9 @@
 
 //config monitor time (ms)
 #define PM_WORK_RUN_NORMAL_INTERVAL		500
+#define PM_WORK_RUN_QUICK_INTERVAL		200
 #define PM_WORK_RUN_CRITICAL_INTERVAL		100
+#define PPS_REQUEST_FAIL_LIMIT			2
 
 enum {
 	PM_ALGO_RET_OK,
@@ -380,28 +382,16 @@ static void usbpd_check_cp_sec_psy(struct usbpd_pm *pdpm)
 	}
 }
 
-static bool ln8000_is_valid = false;
-static bool usbpd_check_ln8000_chg(struct usbpd_pm *pdpm)
+static bool usbpd_is_ln8000(struct usbpd_pm *pdpm)
 {
-	int rc;
-	union power_supply_propval val;
+	union power_supply_propval val = { 0 };
 
-	rc = power_supply_get_property(pdpm->cp_psy,
-				POWER_SUPPLY_PROP_MODEL_NAME, &val);
-	if (rc < 0) {
-		pr_err("Failed getting charger IC name, rc=%d\n", rc);
-		ln8000_is_valid = false;
+	if (!pdpm->cp_psy ||
+	    power_supply_get_property(pdpm->cp_psy,
+				       POWER_SUPPLY_PROP_MODEL_NAME, &val))
 		return false;
-	}
 
-	if (strcmp(val.strval, "ln8000") == 0) {
-		ln8000_is_valid = true;
-        pr_err("Getting ln8000 charger IC name, rc=%d\n", rc);
-	} else {
-		ln8000_is_valid = false;
-        pr_err("Failed getting ln8000 charger IC name, rc=%d\n", rc);
-	}
-	return ln8000_is_valid;
+	return val.strval && !strcmp(val.strval, "ln8000");
 }
 
 static int usbpd_get_effective_fcc_val(struct usbpd_pm *pdpm)
@@ -920,6 +910,7 @@ static void usbpd_pm_evaluate_src_caps(struct usbpd_pm *pdpm)
 	}
 
 	if (pdpm->pps_supported) {
+		pdpm->is_ln8000 = usbpd_is_ln8000(pdpm);
 		pr_info("PPS supported, preferred APDO pos:%d, max volt:%d, current:%d\n",
 				pdpm->apdo_selected_pdo,
 				pdpm->apdo_max_volt,
@@ -958,7 +949,8 @@ static void usbpd_update_pps_status(struct usbpd_pm *pdpm)
 	}
 }
 
-static int usbpd_pm_fc2_charge_algo(struct usbpd_pm *pdpm)
+static int usbpd_pm_fc2_charge_algo(struct usbpd_pm *pdpm,
+				   int *request_voltage, int *request_current)
 {
 	int ret = 0;
 	int steps;
@@ -972,15 +964,19 @@ static int usbpd_pm_fc2_charge_algo(struct usbpd_pm *pdpm)
 	int effective_fcc_val = 0;
 	int effective_fcc_taper = 0;
 	int thermal_level = 0;
+	int cool_overcharge_timeout;
 	int taper_timeout;
 	int ibus_change_timeout;
 	static int curr_fcc_limit, curr_ibus_limit, ibus_limit;
 
-	if (ln8000_is_valid) {
-		taper_timeout = 5000 / PM_WORK_RUN_NORMAL_INTERVAL;
-		ibus_change_timeout = 500 / PM_WORK_RUN_NORMAL_INTERVAL;
+	if (pdpm->is_ln8000) {
+		/* Keep the existing cool overcharge timeout. */
+		cool_overcharge_timeout = 5000 / PM_WORK_RUN_NORMAL_INTERVAL;
+		taper_timeout = 25000 / PM_WORK_RUN_NORMAL_INTERVAL;
+		ibus_change_timeout = 2500 / PM_WORK_RUN_NORMAL_INTERVAL;
 	} else {
 		taper_timeout = 5000 / PM_WORK_RUN_CRITICAL_INTERVAL;
+		cool_overcharge_timeout = taper_timeout;
 		ibus_change_timeout = 500 / PM_WORK_RUN_CRITICAL_INTERVAL;
 	}
 
@@ -1115,7 +1111,7 @@ static int usbpd_pm_fc2_charge_algo(struct usbpd_pm *pdpm)
 	/*check overcharge when it is cool*/
 	if (pdpm->cp.vbat_volt > pm_config.bat_volt_lp_lmt
 			&& is_cool_charge(pdpm)) {
-		if (cool_overcharge_timer++ > taper_timeout) {
+		if (cool_overcharge_timer++ > cool_overcharge_timeout) {
 			pr_info("cool overcharge\n");
 			cool_overcharge_timer = 0;
 			return PM_ALGO_RET_TAPER_DONE;
@@ -1147,22 +1143,15 @@ static int usbpd_pm_fc2_charge_algo(struct usbpd_pm *pdpm)
 
 	steps = min(sw_ctrl_steps, hw_ctrl_steps);
 	pr_info("steps: %d, sw_ctrl_steps:%d, hw_ctrl_steps:%d\n", steps, sw_ctrl_steps, hw_ctrl_steps);
-	pdpm->request_voltage += steps * STEP_MV;
-
 	if (pdpm->apdo_max_volt == PPS_VOL_MAX)
 		pdpm->apdo_max_volt = pdpm->apdo_max_volt - PPS_VOL_HYS;
 
-	if (pdpm->request_voltage > pdpm->apdo_max_volt)
-		pdpm->request_voltage = pdpm->apdo_max_volt;
+	*request_voltage = min(pdpm->request_voltage + steps * STEP_MV,
+			       pdpm->apdo_max_volt);
+	*request_current = min(pdpm->apdo_max_curr, curr_ibus_limit);
 
-	/*if (pdpm->adapter_voltage > 0
-			&& pdpm->request_voltage > pdpm->adapter_voltage + 500)
-		pdpm->request_voltage = pdpm->adapter_voltage + 500; */
-
-	pdpm->request_current = min(pdpm->apdo_max_curr, curr_ibus_limit);
-
-	pr_info("steps:%d, pdpm->request_voltage:%d, pdpm->request_current:%d\n",
-			steps, pdpm->request_voltage, pdpm->request_current);
+	pr_info("steps:%d, proposed PPS request: %d mV, %d mA\n",
+			steps, *request_voltage, *request_current);
 
 	return PM_ALGO_RET_OK;
 }
@@ -1186,10 +1175,30 @@ static void usbpd_pm_move_state(struct usbpd_pm *pdpm, enum pm_state state)
 	pdpm->state = state;
 }
 
+static int usbpd_pm_request_pps(struct usbpd_pm *pdpm, int voltage, int current_ma)
+{
+	int ret;
+
+	ret = usbpd_select_pdo(pdpm->pd, pdpm->apdo_selected_pdo,
+			      voltage * 1000, current_ma * 1000);
+	if (ret) {
+		pr_err_ratelimited("PPS request failed: %d mV, %d mA, ret=%d\n",
+				   voltage, current_ma, ret);
+		return ret;
+	}
+
+	pdpm->request_voltage = voltage;
+	pdpm->request_current = current_ma;
+	return 0;
+}
+
 static int usbpd_pm_sm(struct usbpd_pm *pdpm)
 {
 	int ret;
 	int rc = 0;
+	int request_voltage;
+	int request_current;
+	int voltage_step;
 	static int tune_vbus_retry;
 	static bool stop_sw;
 	static bool recover;
@@ -1268,20 +1277,23 @@ static int usbpd_pm_sm(struct usbpd_pm *pdpm)
 				curr_ibus_lmt = XIAOMI_LOW_POWER_PPS_CURR_MAX;
 			else
 				curr_ibus_lmt = curr_fcc_lmt;
-			pdpm->request_voltage = pdpm->cp.vbat_volt + BUS_VOLT_INIT_UP * 2;
-			pdpm->request_current = min(pdpm->apdo_max_curr, curr_ibus_lmt);
-			pdpm->request_current = min(pdpm->request_current, MAX_BYPASS_CURRENT_MA);
+			request_voltage = pdpm->cp.vbat_volt + BUS_VOLT_INIT_UP * 2;
+			request_current = min3(pdpm->apdo_max_curr, curr_ibus_lmt,
+					       MAX_BYPASS_CURRENT_MA);
 		} else {
 			curr_ibus_lmt = curr_fcc_lmt >> 1;
-			pdpm->request_voltage = pdpm->cp.vbat_volt * 2 + BUS_VOLT_INIT_UP;
-			pdpm->request_current = min(pdpm->apdo_max_curr, curr_ibus_lmt);
+			request_voltage = pdpm->cp.vbat_volt * 2 + BUS_VOLT_INIT_UP;
+			request_current = min(pdpm->apdo_max_curr, curr_ibus_lmt);
 		}
 
-		usbpd_select_pdo(pdpm->pd, pdpm->apdo_selected_pdo,
-				pdpm->request_voltage * 1000, pdpm->request_current * 1000);
-		pr_debug("request_voltage:%d, request_current:%d\n",
-				pdpm->request_voltage, pdpm->request_current);
+		ret = usbpd_pm_request_pps(pdpm, request_voltage, request_current);
+		if (ret) {
+			if (++request_fail_count >= PPS_REQUEST_FAIL_LIMIT)
+				usbpd_pm_move_state(pdpm, PD_PM_STATE_FC2_EXIT);
+			break;
+		}
 
+		request_fail_count = 0;
 		usbpd_pm_move_state(pdpm, PD_PM_STATE_FC2_ENTRY_2);
 
 		tune_vbus_retry = 0;
@@ -1294,44 +1306,36 @@ static int usbpd_pm_sm(struct usbpd_pm *pdpm)
 		if (pdpm->cp.bus_error_status == VBUS_ERROR_LOW ||
 				(pdpm->cp.vbus_volt < pdpm->cp.vbat_volt * 2 + 300 && pdpm->cp.sc8551_charge_mode != SC8551_CHARGE_MODE_BYPASS) ||
 				(pdpm->cp.vbus_volt < pdpm->cp.vbat_volt + BUS_VOLT_INIT_UP && pdpm->cp.sc8551_charge_mode == SC8551_CHARGE_MODE_BYPASS)) {
-			tune_vbus_retry++;
-			pdpm->request_voltage += STEP_MV;
-			usbpd_select_pdo(pdpm->pd, pdpm->apdo_selected_pdo,
-						pdpm->request_voltage * 1000,
-						pdpm->request_current * 1000);
+			voltage_step = STEP_MV;
 		} else if (pdpm->cp.bus_error_status == VBUS_ERROR_HIGH) {
-			tune_vbus_retry++;
-			pdpm->request_voltage -= STEP_MV;
-			usbpd_select_pdo(pdpm->pd, pdpm->apdo_selected_pdo,
-						pdpm->request_voltage * 1000,
-						pdpm->request_current * 1000);
+			voltage_step = -STEP_MV;
 		} else {
-			pr_info("adapter volt tune ok, retry %d times\n", tune_vbus_retry);
-					usbpd_pm_move_state(pdpm, PD_PM_STATE_FC2_ENTRY_3);
-			break;
+			voltage_step = 0;
 		}
 #else
 		pr_info("tune adapter volt %d , vbatt %d\n",
 					pdpm->cp.vbus_volt, pdpm->cp.vbat_volt);
 		if (pdpm->cp.vbus_volt < (pdpm->cp.vbat_volt * 2 + BUS_VOLT_INIT_UP - 50)) {
-			tune_vbus_retry++;
-			pdpm->request_voltage += STEP_MV;
-			usbpd_select_pdo(pdpm->pd, pdpm->apdo_selected_pdo,
-						pdpm->request_voltage * 1000,
-						pdpm->request_current * 1000);
+			voltage_step = STEP_MV;
 		} else if (pdpm->cp.vbus_volt > (pdpm->cp.vbat_volt * 2 + BUS_VOLT_INIT_UP + 200)) {
-			tune_vbus_retry++;
-			pdpm->request_voltage -= STEP_MV;
-			usbpd_select_pdo(pdpm->pd, pdpm->apdo_selected_pdo,
-						pdpm->request_voltage * 1000,
-						pdpm->request_current * 1000);
+			voltage_step = -STEP_MV;
 		} else {
-			pr_info("adapter volt tune ok, retry %d times\n", tune_vbus_retry);
-					usbpd_pm_move_state(pdpm, PD_PM_STATE_FC2_ENTRY_3);
-			break;
+			voltage_step = 0;
 		}
 #endif
-		if (tune_vbus_retry > 60) {
+		if (!voltage_step) {
+			pr_info("adapter volt tune ok, retry %d times\n", tune_vbus_retry);
+			request_fail_count = 0;
+			usbpd_pm_move_state(pdpm, PD_PM_STATE_FC2_ENTRY_3);
+			break;
+		}
+
+		tune_vbus_retry++;
+		ret = usbpd_pm_request_pps(pdpm, pdpm->request_voltage + voltage_step,
+					   pdpm->request_current);
+		request_fail_count = ret ? request_fail_count + 1 : 0;
+		if (tune_vbus_retry > 60 || request_fail_count >= PPS_REQUEST_FAIL_LIMIT) {
+			request_fail_count = 0;
 			if (retry_count < 1) {
 				usbpd_pm_move_state(pdpm, PD_PM_STATE_FC2_ENTRY_1);
 				retry_count++;
@@ -1382,7 +1386,7 @@ static int usbpd_pm_sm(struct usbpd_pm *pdpm)
 #endif
 		usbpd_update_pps_status(pdpm);
 
-		ret = usbpd_pm_fc2_charge_algo(pdpm);
+		ret = usbpd_pm_fc2_charge_algo(pdpm, &request_voltage, &request_current);
 		if (ret == PM_ALGO_RET_THERM_FAULT) {
 			pr_info("Move to stop charging:%d\n", ret);
 			stop_sw = true;
@@ -1403,11 +1407,10 @@ static int usbpd_pm_sm(struct usbpd_pm *pdpm)
 			pr_info("Slow Charging Feature is running %d\n", ret);
 			usbpd_pm_move_state(pdpm, PD_PM_STATE_FC2_EXIT);
 		} else {
-			ret = usbpd_select_pdo(pdpm->pd, pdpm->apdo_selected_pdo, pdpm->request_voltage * 1000, pdpm->request_current * 1000);
+			ret = usbpd_pm_request_pps(pdpm, request_voltage, request_current);
 			if (ret && ret != -ESERVERFAULT && pdpm->cp.vbus_volt <= VALID_VBUS_THRESHOLD) {
-				pr_err("failed request_voltage:%d, request_current:%d\n", pdpm->request_voltage, pdpm->request_current);
 				request_fail_count++;
-				if (request_fail_count > 1) {
+				if (request_fail_count >= PPS_REQUEST_FAIL_LIMIT) {
 					pr_err("failed to request pdo\n");
 					request_fail_count = 0;
 					usbpd_pm_move_state(pdpm, PD_PM_STATE_FC2_EXIT);
@@ -1415,7 +1418,9 @@ static int usbpd_pm_sm(struct usbpd_pm *pdpm)
 				}
 			} else {
 				request_fail_count = 0;
-				pr_info("sucess request_voltage:%d, request_current:%d\n", pdpm->request_voltage, pdpm->request_current);
+				if (!ret)
+					pr_info("PPS request accepted: %d mV, %d mA\n",
+						request_voltage, request_current);
 			}
 		}
 
@@ -1483,11 +1488,12 @@ static void usbpd_pm_workfunc(struct work_struct *work)
 			__func__, pm_config.bat_volt_lp_lmt, pdpm->cp.vbat_volt);
 
 	if (!usbpd_pm_sm(pdpm) && pdpm->pd_active) {
-                if (ln8000_is_valid) {
+		if (pdpm->is_ln8000 && pdpm->state == PD_PM_STATE_FC2_ENTRY_2)
+			interval = PM_WORK_RUN_QUICK_INTERVAL;
+		else if (pdpm->is_ln8000)
 			interval = PM_WORK_RUN_NORMAL_INTERVAL;
-                   } else {
+		else
 			interval = PM_WORK_RUN_CRITICAL_INTERVAL;
-                   }
 
 		schedule_delayed_work(&pdpm->pm_work,
 				msecs_to_jiffies(interval));
@@ -1745,7 +1751,6 @@ static int usbpd_pm_probe(struct platform_device *pdev)
 
 	usbpd_check_cp_psy(pdpm);
 	usbpd_check_cp_sec_psy(pdpm);
-	usbpd_check_ln8000_chg(pdpm);
 	usbpd_check_usb_psy(pdpm);
 
 	INIT_WORK(&pdpm->cp_psy_change_work, cp_psy_change_work);
