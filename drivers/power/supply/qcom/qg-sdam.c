@@ -263,10 +263,16 @@ int qg_sdam_clear(void)
 		return -EINVAL;
 	}
 
-	for (i = SDAM_MIN_OFFSET; i <= SDAM_MAX_OFFSET; i++)
-		rc |= qg_sdam_multibyte_write(i, &data, 1);
+	/* Clear the magic last, so an interrupted reset can be retried. */
+	for (i = SDAM_MIN_OFFSET; i <= SDAM_MAX_OFFSET; i++) {
+		if (i >= QG_SDAM_MAGIC_OFFSET && i < QG_SDAM_MAGIC_OFFSET + 4)
+			continue;
+		rc = qg_sdam_multibyte_write(i, &data, 1);
+		if (rc < 0)
+			return rc;
+	}
 
-	return rc;
+	return qg_sdam_write(SDAM_MAGIC, 0);
 }
 
 int qg_sdam_init(struct device *dev)
