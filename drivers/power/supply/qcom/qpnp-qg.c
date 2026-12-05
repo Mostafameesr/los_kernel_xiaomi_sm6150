@@ -14,6 +14,7 @@
 #define pr_fmt(fmt)	"QG-K: %s: " fmt, __func__
 
 #include <linux/alarmtimer.h>
+#include <linux/capability.h>
 #include <linux/cdev.h>
 #include <linux/device.h>
 #include <linux/interrupt.h>
@@ -2007,6 +2008,10 @@ static int qg_ttf_awake_voter(void *data, bool val)
 }
 
 #define MAX_QG_OK_RETRIES	20
+#define SDAM_MAGIC_NUMBER	0x12345678
+/* One-shot, nonzero SDAM marker consumed only during QG probe. */
+#define SDAM_RESET_REQUEST	0x51475232
+
 static int qg_reset(struct qpnp_qg *chip)
 {
 	int rc = 0, count = 0, soc = 0;
@@ -2065,6 +2070,7 @@ static int qg_reset(struct qpnp_qg *chip)
 
 	if (count == MAX_QG_OK_RETRIES) {
 		qg_dbg(chip, QG_DEBUG_STATUS, "QG_OK not set\n");
+		rc = -ETIMEDOUT;
 		goto done;
 	}
 
@@ -2094,6 +2100,47 @@ done:
 	return rc;
 }
 
+
+/*
+ * A replacement reset must not discard the running SOC/learning state.
+ * Arm it now; the next QG probe clears persistent history before restoring
+ * the profile, cycle buckets and learned capacity. No reset occurs on an
+ * ordinary boot or on a normal fg_reset write.
+ */
+static int qg_request_battery_reset(struct qpnp_qg *chip)
+{
+	u32 marker;
+	int rc;
+
+	if (!capable(CAP_SYS_ADMIN))
+		return -EPERM;
+
+	mutex_lock(&chip->data_lock);
+	if (chip->battery_missing || !chip->profile_loaded ||
+			!chip->soc_reporting_ready || !is_battery_present(chip)) {
+		rc = -ENODEV;
+		goto out;
+	}
+
+	if (is_input_present(chip)) {
+		rc = -EBUSY;
+		goto out;
+	}
+
+	rc = qg_sdam_write(SDAM_MAGIC, SDAM_RESET_REQUEST);
+	if (rc < 0)
+		goto out;
+
+	rc = qg_sdam_read(SDAM_MAGIC, &marker);
+	if (!rc && marker != SDAM_RESET_REQUEST)
+		rc = -EIO;
+	if (!rc)
+		pr_info("Battery replacement reset armed; reboot required\n");
+
+out:
+	mutex_unlock(&chip->data_lock);
+	return rc;
+}
 
 #ifdef CONFIG_K6_CHARGE
 #define FFC_CHG_TERM_SWD_CURRENT	-600
@@ -2293,8 +2340,9 @@ static int qg_psy_set_property(struct power_supply *psy,
 		chip->esr_nominal = pval->intval;
 		break;
 	case POWER_SUPPLY_PROP_FG_RESET:
-		qg_reset(chip);
-		break;
+		if (pval->intval == 2)
+			return qg_request_battery_reset(chip);
+		return qg_reset(chip);
 	case POWER_SUPPLY_PROP_VOLTAGE_MAX:
 		chip->bp.float_volt_uv = pval->intval;
 		break;
@@ -2831,6 +2879,7 @@ static int qg_handle_battery_removal(struct qpnp_qg *chip)
 		return -ENOMEM;
 
 	rc = qg_sdam_multibyte_write(QG_SDAM_VALID_OFFSET, data, length);
+	kfree(data);
 	if (rc < 0)
 		pr_err("Failed to clear SDAM rc=%d\n", rc);
 
@@ -4097,7 +4146,63 @@ static int qg_set_wa_flags(struct qpnp_qg *chip)
 	return 0;
 }
 
-#define SDAM_MAGIC_NUMBER		0x12345678
+/*
+ * Apply an explicit replacement reset before any profile or learned data
+ * is restored. Use the native QG SDAM clear range (not the PMIC register
+ * space or the separate PBS area). The regular initialization path then
+ * restores zero cycle buckets, initializes FCC from the battery profile,
+ * and derives SOC from the actual battery voltage.
+ */
+static void qg_apply_battery_reset(struct qpnp_qg *chip)
+{
+	u32 marker;
+	u8 value;
+	int offset, rc;
+
+	rc = qg_sdam_read(SDAM_MAGIC, &marker);
+	if (rc < 0 || marker != SDAM_RESET_REQUEST)
+		return;
+
+	rc = qg_sdam_clear();
+	if (rc < 0)
+		goto retry;
+
+	/* Read back the native QG range before declaring the reset complete. */
+	for (offset = SDAM_MIN_OFFSET; offset <= SDAM_MAX_OFFSET; offset++) {
+		rc = qg_sdam_multibyte_read(offset, &value, 1);
+		if (rc < 0)
+			goto retry;
+		if (value) {
+			rc = -EIO;
+			goto retry;
+		}
+	}
+
+	rc = qg_sdam_write(SDAM_MAGIC, SDAM_MAGIC_NUMBER);
+	if (rc < 0)
+		goto retry;
+	rc = qg_sdam_read(SDAM_MAGIC, &marker);
+	if (rc < 0)
+		goto retry;
+	if (marker != SDAM_MAGIC_NUMBER) {
+		rc = -EIO;
+		goto retry;
+	}
+
+	/* The existing QG userspace ABI asks its client to clear learned data. */
+	chip->kdata.param[QG_CLEAR_LEARNT_DATA].data = 1;
+	chip->kdata.param[QG_CLEAR_LEARNT_DATA].valid = true;
+	pr_info("Battery replacement reset: QG SDAM cleared and verified\n");
+	return;
+
+retry:
+	pr_err("Battery replacement reset failed rc=%d; history not verified\n",
+			rc);
+	/* Keep the request for a later boot, without blocking normal probe. */
+	if (qg_sdam_write(SDAM_MAGIC, SDAM_RESET_REQUEST) < 0)
+		pr_err("Failed to preserve battery replacement reset request\n");
+}
+
 static int qg_sanitize_sdam(struct qpnp_qg *chip)
 {
 	int rc = 0;
@@ -4111,6 +4216,9 @@ static int qg_sanitize_sdam(struct qpnp_qg *chip)
 
 	if (data == SDAM_MAGIC_NUMBER) {
 		qg_dbg(chip, QG_DEBUG_PON, "SDAM valid\n");
+	} else if (data == SDAM_RESET_REQUEST) {
+		/* A delayed profile reload must not consume a pending request. */
+		pr_warn("Battery replacement reset pending until next probe\n");
 	} else if (data == 0) {
 		rc = qg_sdam_write(SDAM_MAGIC, SDAM_MAGIC_NUMBER);
 		if (!rc)
@@ -5609,6 +5717,8 @@ static int qpnp_qg_probe(struct platform_device *pdev)
 		pr_err("Failed to initialize QG SDAM, rc=%d\n", rc);
 		return rc;
 	}
+
+	qg_apply_battery_reset(chip);
 
 	rc = qg_setup_battery(chip);
 	if (rc < 0) {
