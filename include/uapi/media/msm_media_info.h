@@ -1359,7 +1359,7 @@ static inline unsigned int VENUS_BUFFER_SIZE(
 	case COLOR_FMT_NV12:
 	case COLOR_FMT_P010:
 	case COLOR_FMT_NV12_512:
-		uv_alignment = 4096;
+		uv_alignment = 0;
 		y_plane = y_stride * y_sclines;
 		uv_plane = uv_stride * uv_sclines + uv_alignment;
 		size = y_plane + uv_plane;
