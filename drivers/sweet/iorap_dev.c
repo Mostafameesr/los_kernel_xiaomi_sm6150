@@ -16,6 +16,9 @@
 #include <linux/workqueue.h>
 #include <linux/sched.h>
 #include <linux/cred.h>
+#include <linux/user_namespace.h>
+#include <linux/rcupdate.h>
+#include <linux/pid.h>
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/types.h>
@@ -25,9 +28,15 @@
 
 #define IORAP_DEV_NAME		"iorap_dev"
 
-#define LB_GET_VERSION		0x80044c14U
+#define LB_COLLECT		0xc1084c01U
+#define LB_PREREAD		0xc1084c02U
+#define LB_CLEAR		0xc1084c03U
+#define LB_FLUSH		0xc1084c04U
+#define LB_STOP			0xc1084c05U
+#define LB_RECOVERY		0xc1084c06U
 #define LB_GET_PREREAD_INFO	0xc1084c07U
 #define LB_DO_PREREAD		0xc1084c08U
+#define LB_GET_VERSION		0x80044c14U
 
 #define IORAP_PKG_LEN		256
 #define IORAP_PATH_LEN		256
@@ -46,7 +55,7 @@
 #define IORAP_B_ENTRIES_OFF	0x118
 
 #define IORAP_MAX_PKGS		64
-#define IORAP_MAX_FILES		16
+#define IORAP_MAX_FILES		32
 #define IORAP_MAX_BITMAP_WORDS	64
 #define IORAP_MAX_RA_PAGES	(IORAP_MAX_BITMAP_WORDS * 64)
 #define IORAP_RA_CHUNK_PAGES	32
@@ -84,6 +93,12 @@ struct iorap_pkg_rec {
 	bool used;
 };
 
+struct iorap_cmd_req {
+	u32 uid;
+	u32 pid;
+	char pkg[IORAP_PKG_LEN];
+} __packed;
+
 struct iorap_sample {
 	struct file *filp;
 	pgoff_t index;
@@ -115,6 +130,9 @@ static atomic64_t stat_cache_misses;
 static atomic64_t stat_files_ra;
 static atomic64_t stat_pages_ra;
 static atomic64_t stat_collected_samples;
+static atomic64_t stat_collect_cmds;
+static atomic64_t stat_stop_cmds;
+static atomic64_t stat_clear_cmds;
 static atomic64_t stat_errors;
 
 static struct proc_dir_entry *iorap_proc_dir;
@@ -137,13 +155,20 @@ static bool iorap_valid_path(const char *path)
 
 static bool iorap_trackable_path(const char *path)
 {
+	size_t len;
+
 	if (!iorap_valid_path(path))
 		return false;
 	if (!strncmp(path, "/proc/", 6) ||
 	    !strncmp(path, "/sys/", 5) ||
 	    !strncmp(path, "/dev/", 5) ||
 	    !strncmp(path, "/acct/", 6) ||
-	    !strncmp(path, "/debug/", 7))
+	    !strncmp(path, "/debug/", 7) ||
+	    !strncmp(path, "/memfd:", 7) ||
+	    !strncmp(path, "/anon_inode:", 12))
+		return false;
+	len = strnlen(path, IORAP_PATH_LEN);
+	if (len >= 10 && !strcmp(path + len - 10, " (deleted)"))
 		return false;
 	return true;
 }
@@ -468,6 +493,117 @@ static int iorap_do_file_readahead(const struct iorap_file_rec *rec,
 	return 0;
 }
 
+static int iorap_read_cmd_req(void __user *up, struct iorap_cmd_req *req)
+{
+	if (copy_from_user(req, up, sizeof(*req)))
+		return -EFAULT;
+	req->pkg[IORAP_PKG_LEN - 1] = '\0';
+	if (!req->uid && req->pid) {
+		struct task_struct *t;
+
+		rcu_read_lock();
+		t = find_task_by_vpid((pid_t)req->pid);
+		if (t)
+			req->uid = from_kuid_munged(&init_user_ns,
+						    __task_cred(t)->uid);
+		rcu_read_unlock();
+	}
+	return 0;
+}
+
+static void iorap_finish_active_collect(void)
+{
+	int idx;
+
+	atomic_set(&iorap_collect_active, 0);
+	flush_work(&iorap_collect_work);
+
+	mutex_lock(&iorap_lock);
+	idx = iorap_collect_idx;
+	if (idx >= 0 && idx < IORAP_MAX_PKGS && iorap_pkgs[idx].used)
+		iorap_pkgs[idx].collected = true;
+	iorap_collect_idx = -1;
+	mutex_unlock(&iorap_lock);
+}
+
+static long iorap_handle_collect(void __user *up)
+{
+	struct iorap_cmd_req req;
+	struct iorap_pkg_rec *rec;
+	int idx = -1, ret;
+
+	ret = iorap_read_cmd_req(up, &req);
+	if (ret)
+		return ret;
+	if (!req.pkg[0] || req.uid < 10000)
+		return 0;
+
+	atomic64_inc(&stat_collect_cmds);
+	if (atomic_read(&iorap_collect_active) &&
+	    (u32)atomic_read(&iorap_collect_uid) == req.uid) {
+		mod_delayed_work(system_unbound_wq,
+				 &iorap_collect_finish_work,
+				 msecs_to_jiffies(IORAP_COLLECT_MS));
+		return 0;
+	}
+	if (atomic_read(&iorap_collect_active)) {
+		cancel_delayed_work_sync(&iorap_collect_finish_work);
+		iorap_finish_active_collect();
+	}
+
+	mutex_lock(&iorap_lock);
+	rec = iorap_find_pkg(req.uid, req.pkg, true, &idx);
+	if (rec && !rec->collected)
+		iorap_start_collect(idx, req.uid);
+	mutex_unlock(&iorap_lock);
+	return 0;
+}
+
+static long iorap_handle_stop(void __user *up)
+{
+	struct iorap_cmd_req req;
+	int ret;
+
+	ret = iorap_read_cmd_req(up, &req);
+	if (ret)
+		return ret;
+
+	atomic64_inc(&stat_stop_cmds);
+	if (atomic_read(&iorap_collect_active) &&
+	    (!req.uid || (u32)atomic_read(&iorap_collect_uid) == req.uid)) {
+		cancel_delayed_work_sync(&iorap_collect_finish_work);
+		iorap_finish_active_collect();
+	}
+	return 0;
+}
+
+static long iorap_handle_clear(void __user *up)
+{
+	struct iorap_cmd_req req;
+	int i, ret;
+
+	ret = iorap_read_cmd_req(up, &req);
+	if (ret)
+		return ret;
+
+	atomic64_inc(&stat_clear_cmds);
+	mutex_lock(&iorap_lock);
+	for (i = 0; i < IORAP_MAX_PKGS; i++) {
+		if (iorap_pkgs[i].used &&
+		    !strncmp(iorap_pkgs[i].pkg, req.pkg, IORAP_PKG_LEN)) {
+			if (iorap_collect_idx == i) {
+				atomic_set(&iorap_collect_active, 0);
+				iorap_collect_idx = -1;
+			}
+			memset(&iorap_pkgs[i], 0, sizeof(iorap_pkgs[i]));
+			break;
+		}
+	}
+	mutex_unlock(&iorap_lock);
+	return 0;
+}
+
+
 static long iorap_handle_get_info(void __user *up)
 {
 	enum iorap_layout layout;
@@ -506,6 +642,51 @@ static long iorap_handle_get_info(void __user *up)
 		   IORAP_A_SIZE_OFF : IORAP_B_GET_SIZE_OFF;
 	if (copy_to_user((u8 __user *)up + size_off, &size, sizeof(size)))
 		return -EFAULT;
+	return 0;
+}
+
+static long iorap_handle_preread_cmd(void __user *up)
+{
+	struct iorap_cmd_req req;
+	struct iorap_pkg_rec *rec;
+	struct iorap_file_rec *files_copy;
+	struct iorap_entry_hdr hdr;
+	u64 *bitmap;
+	int i, ret;
+
+	ret = iorap_read_cmd_req(up, &req);
+	if (ret)
+		return ret;
+	if (!req.pkg[0])
+		return 0;
+
+	files_copy = kvzalloc(sizeof(*files_copy) * IORAP_MAX_FILES, GFP_KERNEL);
+	bitmap = kzalloc(sizeof(u64) * IORAP_MAX_BITMAP_WORDS, GFP_KERNEL);
+	if (!files_copy || !bitmap) {
+		kvfree(files_copy);
+		kfree(bitmap);
+		return -ENOMEM;
+	}
+
+	mutex_lock(&iorap_lock);
+	rec = iorap_find_pkg(req.uid, req.pkg, false, NULL);
+	if (!rec || !rec->file_count || !rec->collected) {
+		mutex_unlock(&iorap_lock);
+		kvfree(files_copy);
+		kfree(bitmap);
+		return 0;
+	}
+	memcpy(files_copy, rec->files, sizeof(*files_copy) * IORAP_MAX_FILES);
+	mutex_unlock(&iorap_lock);
+
+	for (i = 0; i < IORAP_MAX_FILES; i++) {
+		if (!files_copy[i].used || !files_copy[i].bitmap_words)
+			continue;
+		iorap_do_file_readahead(&files_copy[i], &hdr, bitmap);
+	}
+
+	kvfree(files_copy);
+	kfree(bitmap);
 	return 0;
 }
 
@@ -629,6 +810,12 @@ static int iorap_preread_show(struct seq_file *m, void *v)
 	seq_printf(m, "cache_misses: %lld\n", atomic64_read(&stat_cache_misses));
 	seq_printf(m, "collected_samples: %lld\n",
 		   atomic64_read(&stat_collected_samples));
+	seq_printf(m, "collect_cmds: %lld\n",
+		   atomic64_read(&stat_collect_cmds));
+	seq_printf(m, "stop_cmds: %lld\n",
+		   atomic64_read(&stat_stop_cmds));
+	seq_printf(m, "clear_cmds: %lld\n",
+		   atomic64_read(&stat_clear_cmds));
 	seq_printf(m, "files_readahead: %lld\n", atomic64_read(&stat_files_ra));
 	seq_printf(m, "pages_readahead: %lld\n", atomic64_read(&stat_pages_ra));
 	seq_printf(m, "errors: %lld\n", atomic64_read(&stat_errors));
@@ -748,6 +935,21 @@ static long iorap_dev_ioctl(struct file *file, unsigned int cmd,
 			return -EFAULT;
 		return 0;
 	}
+	case LB_COLLECT:
+		return iorap_handle_collect((void __user *)arg);
+	case LB_PREREAD:
+		return iorap_handle_preread_cmd((void __user *)arg);
+	case LB_CLEAR:
+		return iorap_handle_clear((void __user *)arg);
+	case LB_FLUSH:
+		flush_work(&iorap_collect_work);
+		return 0;
+	case LB_STOP:
+		return iorap_handle_stop((void __user *)arg);
+	case LB_RECOVERY:
+		cancel_delayed_work_sync(&iorap_collect_finish_work);
+		iorap_finish_active_collect();
+		return 0;
 	case LB_GET_PREREAD_INFO:
 		return iorap_handle_get_info((void __user *)arg);
 	case LB_DO_PREREAD:
@@ -785,6 +987,7 @@ static int __init iorap_dev_init(void)
 {
 	int ret;
 
+	BUILD_BUG_ON(sizeof(struct iorap_cmd_req) != 0x108);
 	BUILD_BUG_ON(sizeof(struct iorap_entry_hdr) != 0x128);
 	BUILD_BUG_ON(offsetof(struct iorap_entry_hdr, mtime) != 0x00);
 	BUILD_BUG_ON(offsetof(struct iorap_entry_hdr, bitmap_bits) != 0x18);
