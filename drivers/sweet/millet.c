@@ -170,7 +170,6 @@ static atomic64_t stat_binder_events;
 static atomic64_t stat_binder_overflow;
 static atomic64_t stat_binder_wait4;
 static atomic64_t stat_pkg_in_events;
-static atomic64_t stat_pkg_out_events;
 static atomic64_t stat_pkg_cleared;
 static atomic64_t stat_binder_queries;
 
@@ -584,9 +583,9 @@ static struct sock *millet_lookup_sk(struct sk_buff *skb, u8 pf,
 	return sk;
 }
 
-static unsigned int millet_nf_handle(struct sk_buff *skb,
-				     const struct nf_hook_state *state,
-				     bool is_out)
+static unsigned int millet_nf_local_in(void *priv,
+				       struct sk_buff *skb,
+				       const struct nf_hook_state *state)
 {
 	struct sock *sk;
 	bool refcounted = false;
@@ -608,13 +607,8 @@ static unsigned int millet_nf_handle(struct sk_buff *skb,
 
 			millet_fill_common(&msg, PKG_TYPE, PKG_TYPE,
 					   MSG_TO_USER, uid);
-			msg.pri[0] = is_out ? 1ULL : 0ULL;
-			if (!millet_sendmsg(&msg)) {
-				if (is_out)
-					atomic64_inc(&stat_pkg_out_events);
-				else
-					atomic64_inc(&stat_pkg_in_events);
-			}
+			if (!millet_sendmsg(&msg))
+				atomic64_inc(&stat_pkg_in_events);
 		}
 	}
 
@@ -624,20 +618,6 @@ static unsigned int millet_nf_handle(struct sk_buff *skb,
 	return NF_ACCEPT;
 }
 
-static unsigned int millet_nf_local_in(void *priv,
-				       struct sk_buff *skb,
-				       const struct nf_hook_state *state)
-{
-	return millet_nf_handle(skb, state, false);
-}
-
-static unsigned int millet_nf_local_out(void *priv,
-					struct sk_buff *skb,
-					const struct nf_hook_state *state)
-{
-	return millet_nf_handle(skb, state, true);
-}
-
 static const struct nf_hook_ops millet_nf_ops[] = {
 	{
 		.hook = millet_nf_local_in,
@@ -645,23 +625,11 @@ static const struct nf_hook_ops millet_nf_ops[] = {
 		.hooknum = NF_INET_LOCAL_IN,
 		.priority = NF_IP_PRI_LAST,
 	},
-	{
-		.hook = millet_nf_local_out,
-		.pf = NFPROTO_IPV4,
-		.hooknum = NF_INET_LOCAL_OUT,
-		.priority = NF_IP_PRI_LAST,
-	},
 #ifdef CONFIG_IPV6
 	{
 		.hook = millet_nf_local_in,
 		.pf = NFPROTO_IPV6,
 		.hooknum = NF_INET_LOCAL_IN,
-		.priority = NF_IP6_PRI_LAST,
-	},
-	{
-		.hook = millet_nf_local_out,
-		.pf = NFPROTO_IPV6,
-		.hooknum = NF_INET_LOCAL_OUT,
 		.priority = NF_IP6_PRI_LAST,
 	},
 #endif
@@ -846,12 +814,7 @@ static int millet_stat_show(struct seq_file *m, void *v)
 	seq_printf(m, "binder_wait4: %lld\n",
 		   atomic64_read(&stat_binder_wait4));
 	seq_printf(m, "pkg_events: %lld\n",
-		   atomic64_read(&stat_pkg_in_events) +
-		   atomic64_read(&stat_pkg_out_events));
-	seq_printf(m, "pkg_in_events: %lld\n",
 		   atomic64_read(&stat_pkg_in_events));
-	seq_printf(m, "pkg_out_events: %lld\n",
-		   atomic64_read(&stat_pkg_out_events));
 	seq_printf(m, "pkg_cleared: %lld\n",
 		   atomic64_read(&stat_pkg_cleared));
 	seq_printf(m, "binder_queries: %lld\n",
