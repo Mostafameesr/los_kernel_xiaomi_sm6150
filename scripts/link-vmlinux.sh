@@ -77,7 +77,7 @@ lto_lds()
 		return
 	fi
 
-	${srctree}/scripts/generate_initcall_order.pl \
+	${PERL:-perl} ${srctree}/scripts/generate_initcall_order.pl \
 		built-in.a ${KBUILD_VMLINUX_LIBS} \
 		> .tmp_lto.lds
 

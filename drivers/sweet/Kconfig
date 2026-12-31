@@ -1,0 +1,27 @@
+menu "Sweet kernel driver shims"
+
+config SWEET_IORAP
+	tristate "iorap_dev misc device and /proc/iorap_node/collect shim"
+	default y
+	help
+	  Provides /dev/iorap_dev and /proc/iorap_node/collect for the
+	  Xiaomi launch_boost iorapd daemon on sweet, implementing the
+	  verified ioctl ABI (LB_GET_VERSION, LB_GET_PREREAD_INFO).
+
+config SWEET_XR_FBT
+	tristate "/dev/xr_fbt and /dev/xr_perf_actuator QoS ABI shim"
+	default y
+	help
+	  Provides the /dev/xr_fbt (and v1 alias /dev/xr_perf_actuator)
+	  ioctl ABI used by libxqos.so on sweet and keeps per-tid QoS
+	  state for the supported ioctl set.
+
+config SWEET_MILLET
+	tristate "NETLINK_MILLET protocol 31 core shim"
+	default y
+	help
+	  Provides the AF_NETLINK protocol 31 family used by HyperOS
+	  millet_monitor / libmillet_comm on sweet, including loopback
+	  registration and the kernel/userspace handshake.
+
+endmenu
