@@ -39,6 +39,7 @@
 #include <linux/delayacct.h>
 #include <linux/psi.h>
 #include "internal.h"
+#include "../drivers/sweet/sweet_hooks.h"
 
 #define CREATE_TRACE_POINTS
 #include <trace/events/filemap.h>
@@ -2126,8 +2127,10 @@ page_ok:
 		 * When a sequential read accesses a page several times,
 		 * only mark it as accessed the first time.
 		 */
-		if (prev_index != index || offset != prev_offset)
+		if (prev_index != index || offset != prev_offset) {
 			mark_page_accessed(page);
+			sweet_iorap_record_page(filp, index);
+		}
 		prev_index = index;
 
 		/*
@@ -2697,6 +2700,7 @@ repeat:
 
 		if (alloc_set_pte(vmf, NULL, page))
 			goto unlock;
+		sweet_iorap_record_page(file, iter.index);
 		unlock_page(page);
 		goto next;
 unlock:

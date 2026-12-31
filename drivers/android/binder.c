@@ -71,6 +71,11 @@
 #include <linux/pid_namespace.h>
 #include <linux/security.h>
 #include <linux/spinlock.h>
+#include <linux/cgroup.h>
+#include <linux/cred.h>
+#include <linux/uidgid.h>
+#include <linux/user_namespace.h>
+#include "../sweet/sweet_hooks.h"
 
 #include <uapi/linux/android/binder.h>
 #include <uapi/linux/sched/types.h>
@@ -3045,8 +3050,19 @@ static int binder_proc_transaction(struct binder_transaction *t,
 			(thread && thread->is_dead)) {
 		bool proc_is_dead = proc->is_dead
 			|| (thread && thread->is_dead);
+		struct binder_thread *from = t->from;
+		int caller_pid = (from && from->proc) ? from->proc->pid : 0;
+		int caller_tid = from ? from->pid : 0;
+		u32 caller_uid = from_kuid_munged(&init_user_ns, t->sender_euid);
+		u32 target_uid = proc->cred ?
+			from_kuid_munged(&init_user_ns, proc->cred->uid) : 0;
 		binder_inner_proc_unlock(proc);
 		binder_node_unlock(node);
+		if (!proc_is_dead)
+			sweet_millet_binder_wait4(proc->pid, target_uid,
+						  caller_pid, caller_tid,
+						  caller_uid, t->flags,
+						  t->code);
 		return proc_is_dead ? BR_DEAD_REPLY : BR_FROZEN_REPLY;
 	}
 
@@ -3355,6 +3371,21 @@ static void binder_transaction(struct binder_proc *proc,
 		e->to_thread = target_thread->pid;
 	e->to_proc = target_proc->pid;
 
+	sweet_millet_binder_trans(reply, target_proc->pid,
+				  target_proc->cred ?
+				  from_kuid_munged(&init_user_ns,
+						   target_proc->cred->uid) : 0,
+				  target_proc->is_frozen ||
+				  (target_proc->tsk &&
+				   cgroup_task_frozen(target_proc->tsk)),
+				  proc->pid, thread->pid,
+				  proc->cred ?
+				  from_kuid_munged(&init_user_ns,
+						   proc->cred->uid) : 0,
+				  target_proc->alloc.buffer_size,
+				  target_proc->alloc.free_async_space,
+				  tr->flags, tr->code);
+
 	/* TODO: reuse incoming transaction for reply */
 	t = kzalloc(sizeof(*t), GFP_KERNEL);
 	if (t == NULL) {
@@ -3448,6 +3479,20 @@ static void binder_transaction(struct binder_proc *proc,
 		 * -ESRCH indicates VMA cleared. The target is dying.
 		 */
 		return_error_param = PTR_ERR(t->buffer);
+		if (return_error_param == -ENOSPC)
+			sweet_millet_binder_overflow(
+				target_proc->pid,
+				target_proc->cred ?
+				from_kuid_munged(&init_user_ns,
+						 target_proc->cred->uid) : 0,
+				target_proc->is_frozen ||
+				(target_proc->tsk &&
+				 cgroup_task_frozen(target_proc->tsk)),
+				proc->pid, thread->pid,
+				proc->cred ?
+				from_kuid_munged(&init_user_ns,
+						 proc->cred->uid) : 0,
+				tr->flags, tr->code);
 		return_error = return_error_param == -ESRCH ?
 			BR_DEAD_REPLY : BR_FAILED_REPLY;
 		return_error_line = __LINE__;
@@ -5261,6 +5306,61 @@ static int binder_ioctl_freeze(struct binder_freeze_info *info,
 
 	return ret;
 }
+
+#ifdef CONFIG_SWEET_MILLET
+int sweet_millet_binder_stat(u32 target_uid, int *out_pid, int *out_tid,
+			     u32 *out_reason)
+{
+	struct binder_proc *proc;
+	int found = 0;
+
+	if (!out_pid || !out_tid || !out_reason)
+		return 0;
+
+	mutex_lock(&binder_procs_lock);
+	hlist_for_each_entry(proc, &binder_procs, proc_node) {
+		struct rb_node *n;
+		u32 st = SWEET_BINDER_IN_IDLE;
+		int busy_tid = 0;
+
+		if (proc->is_dead || !proc->cred)
+			continue;
+		if (from_kuid_munged(&init_user_ns, proc->cred->uid) != target_uid)
+			continue;
+
+		binder_inner_proc_lock(proc);
+		if (proc->outstanding_txns > 0 || !list_empty(&proc->todo))
+			st = SWEET_BINDER_PROC_IN_BUSY;
+
+		for (n = rb_first(&proc->threads); n; n = rb_next(n)) {
+			struct binder_thread *th =
+				rb_entry(n, struct binder_thread, rb_node);
+
+			if (th->transaction_stack) {
+				st = SWEET_BINDER_IN_TRANSACTION;
+				busy_tid = th->pid;
+				break;
+			}
+			if (!list_empty(&th->todo)) {
+				st = SWEET_BINDER_THREAD_IN_BUSY;
+				busy_tid = th->pid;
+			}
+		}
+		binder_inner_proc_unlock(proc);
+
+		if (st != SWEET_BINDER_IN_IDLE) {
+			*out_pid = proc->pid;
+			*out_tid = busy_tid ? busy_tid : proc->pid;
+			*out_reason = st;
+			found = 1;
+			break;
+		}
+	}
+	mutex_unlock(&binder_procs_lock);
+
+	return found;
+}
+#endif /* CONFIG_SWEET_MILLET */
 
 static int binder_ioctl_get_freezer_info(
 				struct binder_frozen_status_info *info)

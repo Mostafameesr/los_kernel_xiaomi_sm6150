@@ -55,6 +55,7 @@
 #include <asm/siginfo.h>
 #include <asm/cacheflush.h>
 #include "audit.h"	/* audit_signal_info() */
+#include "../drivers/sweet/sweet_hooks.h"
 
 /*
  * SLAB caches for signal bits.
@@ -1224,6 +1225,9 @@ int do_send_sig_info(int sig, struct siginfo *info, struct task_struct *p,
 		ret = send_signal(sig, info, p, group);
 		unlock_task_sighand(p, &flags);
 	}
+
+	if (!ret)
+		sweet_millet_sig_notify(sig, current, p);
 
 	return ret;
 }
