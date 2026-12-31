@@ -40,6 +40,14 @@ config VIRTIO_VSOCKETS
 	  To compile this driver as a module, choose M here: the module will be
 	  called vmw_vsock_virtio_transport. If unsure, say N.
 
+config VSOCKETS_LOOPBACK
+	tristate "virtio loopback transport for Virtual Sockets"
+	depends on VSOCKETS
+	select VIRTIO_VSOCKETS_COMMON
+	help
+	  This module implements a loopback transport for Virtual Sockets,
+	  allowing local AF_VSOCK communication without a hypervisor.
+
 config VIRTIO_VSOCKETS_COMMON
 	tristate
 	help
