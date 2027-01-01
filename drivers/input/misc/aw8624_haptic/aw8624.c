@@ -541,6 +541,10 @@ aw8624_haptic_play_mode(struct aw8624 *aw8624, unsigned char play_mode)
 	case AW8624_HAPTIC_STANDBY_MODE:
 		aw8624->play_mode = AW8624_HAPTIC_STANDBY_MODE;
 		aw8624_i2c_write_bits(aw8624,
+				      AW8624_REG_SYSINTM,
+				      AW8624_BIT_SYSINTM_UVLO_MASK,
+				      AW8624_BIT_SYSINTM_UVLO_OFF);
+		aw8624_i2c_write_bits(aw8624,
 				      AW8624_REG_SYSCTRL,
 				      AW8624_BIT_SYSCTRL_WORK_MODE_MASK,
 				      AW8624_BIT_SYSCTRL_STANDBY);
@@ -4219,6 +4223,15 @@ static DEVICE_ATTR(ram_vbat_comp, S_IWUSR | S_IRUGO, aw8624_ram_vbat_comp_show,
 		   aw8624_ram_vbat_comp_store);
 static DEVICE_ATTR(osc_cali, S_IWUSR | S_IRUGO, aw8624_osc_cali_show,
 		   aw8624_osc_cali_store);
+static ssize_t aw8624_f0_value_show(struct device *dev,
+				    struct device_attribute *attr, char *buf)
+{
+	struct aw8624 *aw8624 = dev_get_drvdata(dev);
+
+	return scnprintf(buf, PAGE_SIZE, "%d\n", aw8624->f0);
+}
+
+static DEVICE_ATTR(f0_value, S_IRUGO, aw8624_f0_value_show, NULL);
 static DEVICE_ATTR(f0_save, S_IWUSR | S_IRUGO, aw8624_f0_save_show,
 		   aw8624_f0_save_store);
 static DEVICE_ATTR(osc_save, S_IWUSR | S_IRUGO, aw8624_osc_cali_show,
@@ -4302,6 +4315,7 @@ static struct attribute *aw8624_vibrator_attributes[] = {
 	&dev_attr_ram_vbat_comp.attr,
 	&dev_attr_osc_cali.attr,
 	&dev_attr_osc_save.attr,
+	&dev_attr_f0_value.attr,
 	&dev_attr_f0_save.attr,
 	&dev_attr_custom_wave.attr,
 	NULL
