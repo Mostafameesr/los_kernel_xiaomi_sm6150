@@ -362,6 +362,8 @@ struct aw8624 {
 
 	unsigned char rtp_init;
 	unsigned char ram_init;
+	int is_custom_wave;
+	int custom_wave_id;
 
 	unsigned int f0;
 	unsigned int cont_f0;

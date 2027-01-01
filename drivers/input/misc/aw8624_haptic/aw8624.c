@@ -33,6 +33,7 @@
 #include <linux/pm_qos.h>
 #include "aw8624_reg.h"
 #include "aw8624.h"
+#include "ringbuffer.h"
 
 /******************************************************
  *
@@ -1086,33 +1087,49 @@ static int aw8624_haptic_rtp_init(struct aw8624 *aw8624)
 	while ((!aw8624_haptic_rtp_get_fifo_afs(aw8624)) &&
 	       (aw8624->play_mode == AW8624_HAPTIC_RTP_MODE) &&
 	       !atomic_read(&aw8624->exit_in_rtp_loop)) {
-		if (rtp_start) {
-			if ((aw8624_rtp->len - aw8624->rtp_cnt) <
-			    aw8624->ram.base_addr)
-				buf_len = aw8624_rtp->len - aw8624->rtp_cnt;
-			else
-				buf_len = (aw8624->ram.base_addr);
-			aw8624_i2c_writes(aw8624, AW8624_REG_RTP_DATA,
-					  &aw8624_rtp->data[aw8624->rtp_cnt],
-					  buf_len);
-			rtp_start = false;
+		if (aw8624->is_custom_wave == 0) {
+			if (rtp_start) {
+				if ((aw8624_rtp->len - aw8624->rtp_cnt) <
+				    aw8624->ram.base_addr)
+					buf_len = aw8624_rtp->len - aw8624->rtp_cnt;
+				else
+					buf_len = (aw8624->ram.base_addr);
+				aw8624_i2c_writes(aw8624, AW8624_REG_RTP_DATA,
+						  &aw8624_rtp->data[aw8624->rtp_cnt],
+						  buf_len);
+				rtp_start = false;
+			} else {
+				if ((aw8624_rtp->len - aw8624->rtp_cnt) <
+				    (aw8624->ram.base_addr >> 2))
+					buf_len = aw8624_rtp->len - aw8624->rtp_cnt;
+				else
+					buf_len = aw8624->ram.base_addr >> 2;
+				aw8624_i2c_writes(aw8624, AW8624_REG_RTP_DATA,
+						  &aw8624_rtp->data[aw8624->rtp_cnt],
+						  buf_len);
+			}
+			aw8624->rtp_cnt += buf_len;
+			pr_debug("%s: update rtp_cnt = %d \n", __func__,
+				 aw8624->rtp_cnt);
+			if (aw8624->rtp_cnt == aw8624_rtp->len) {
+				pr_info("%s: rtp update complete\n", __func__);
+				aw8624->rtp_cnt = 0;
+				break;
+			}
 		} else {
-			if ((aw8624_rtp->len - aw8624->rtp_cnt) <
-			    (aw8624->ram.base_addr >> 2))
-				buf_len = aw8624_rtp->len - aw8624->rtp_cnt;
-			else
-				buf_len = aw8624->ram.base_addr >> 2;
-			aw8624_i2c_writes(aw8624, AW8624_REG_RTP_DATA,
-					  &aw8624_rtp->data[aw8624->rtp_cnt],
-					  buf_len);
-		}
-		aw8624->rtp_cnt += buf_len;
-		pr_debug("%s: update rtp_cnt = %d \n", __func__,
-			 aw8624->rtp_cnt);
-		if (aw8624->rtp_cnt == aw8624_rtp->len) {
-			pr_info("%s: rtp update complete\n", __func__);
-			aw8624->rtp_cnt = 0;
-			break;
+			unsigned int req_len = rtp_start ?
+				aw8624->ram.base_addr :
+				(aw8624->ram.base_addr >> 2);
+			rtp_start = false;
+			buf_len = read_rb(aw8624_rtp->data, req_len);
+			if (buf_len > 0)
+				aw8624_i2c_writes(aw8624, AW8624_REG_RTP_DATA,
+						  aw8624_rtp->data, buf_len);
+			if (buf_len < req_len) {
+				aw8624->rtp_cnt = 0;
+				aw8624_haptic_set_rtp_aei(aw8624, false);
+				break;
+			}
 		}
 	}
 	enable_irq(gpio_to_irq(aw8624->irq_gpio));
@@ -1467,54 +1484,94 @@ static void aw8624_rtp_work_routine(struct work_struct *work)
 	}
 	atomic_set(&aw8624->exit_in_rtp_loop, 0);
 	wake_up_interruptible(&aw8624->stop_wait_q);
+
+	if (aw8624->is_custom_wave == 1 && aw8624->state &&
+	    aw8624->ram.base_addr > 0) {
+		while (get_rb_avalible_size() < aw8624->ram.base_addr &&
+		       !rb_shoule_exit()) {
+			mutex_unlock(&aw8624->lock);
+			ret = wait_event_interruptible(
+				aw8624->stop_wait_q,
+				(get_rb_avalible_size() >= aw8624->ram.base_addr) ||
+				rb_shoule_exit());
+			if (ret == -ERESTARTSYS)
+				return;
+			mutex_lock(&aw8624->lock);
+		}
+	}
+
 	aw8624_haptic_stop(aw8624);
 
 	if (aw8624->state) {
 		pm_stay_awake(aw8624->dev);
 		aw8624->wk_lock_flag = 1;
 		aw8624_haptic_effect_strength(aw8624);
-		aw8624->rtp_file_num = aw8624->effect_id - 20;
-		pr_info("%s:   aw8624->rtp_file_num =%d\n", __func__,
-			aw8624->rtp_file_num);
-		if (aw8624->rtp_file_num < 0)
-			aw8624->rtp_file_num = 0;
-		if (aw8624->rtp_file_num >
-		    ((sizeof(aw8624_rtp_name) / AW8624_RTP_NAME_MAX) - 1))
-			aw8624->rtp_file_num =
-			    (sizeof(aw8624_rtp_name) / AW8624_RTP_NAME_MAX) - 1;
+		if (aw8624->is_custom_wave == 0) {
+			aw8624->rtp_file_num = aw8624->effect_id - 20;
+			pr_info("%s:   aw8624->rtp_file_num =%d\n", __func__,
+				aw8624->rtp_file_num);
+			if (aw8624->rtp_file_num < 0)
+				aw8624->rtp_file_num = 0;
+			if (aw8624->rtp_file_num >
+			    ((sizeof(aw8624_rtp_name) / AW8624_RTP_NAME_MAX) - 1))
+				aw8624->rtp_file_num =
+				    (sizeof(aw8624_rtp_name) / AW8624_RTP_NAME_MAX) - 1;
 
-		/* fw loaded */
-		ret = request_firmware(&rtp_file,
-				       aw8624_rtp_name[aw8624->rtp_file_num],
-				       aw8624->dev);
-		if (ret < 0) {
-			pr_err("%s: failed to read %s\n", __func__,
-			       aw8624_rtp_name[aw8624->rtp_file_num]);
-			if (aw8624->wk_lock_flag == 1) {
-				pm_relax(aw8624->dev);
-				aw8624->wk_lock_flag = 0;
+			/* fw loaded */
+			ret = request_firmware(&rtp_file,
+					       aw8624_rtp_name[aw8624->rtp_file_num],
+					       aw8624->dev);
+			if (ret < 0) {
+				pr_err("%s: failed to read %s\n", __func__,
+				       aw8624_rtp_name[aw8624->rtp_file_num]);
+				if (aw8624->wk_lock_flag == 1) {
+					pm_relax(aw8624->dev);
+					aw8624->wk_lock_flag = 0;
+				}
+				mutex_unlock(&aw8624->lock);
+				return;
 			}
-			mutex_unlock(&aw8624->lock);
-			return;
-		}
-		aw8624->rtp_init = 0;
-		vfree(aw8624_rtp);
-		aw8624_rtp = vmalloc(rtp_file->size + sizeof(int));
-		if (!aw8624_rtp) {
+			aw8624->rtp_init = 0;
+			vfree(aw8624_rtp);
+			aw8624_rtp = vmalloc(rtp_file->size + sizeof(int));
+			if (!aw8624_rtp) {
+				release_firmware(rtp_file);
+				pr_err("%s: error allocating memory\n", __func__);
+				if (aw8624->wk_lock_flag == 1) {
+					pm_relax(aw8624->dev);
+					aw8624->wk_lock_flag = 0;
+				}
+				mutex_unlock(&aw8624->lock);
+				return;
+			}
+			aw8624_rtp->len = rtp_file->size;
+			pr_info("%s: rtp file [%s] size = %d\n", __func__,
+				aw8624_rtp_name[aw8624->rtp_file_num], aw8624_rtp->len);
+			memcpy(aw8624_rtp->data, rtp_file->data, rtp_file->size);
 			release_firmware(rtp_file);
-			pr_err("%s: error allocating memory\n", __func__);
-			if (aw8624->wk_lock_flag == 1) {
-				pm_relax(aw8624->dev);
-				aw8624->wk_lock_flag = 0;
+		} else {
+			aw8624->rtp_init = 0;
+			vfree(aw8624_rtp);
+			if (aw8624->ram.base_addr == 0) {
+				aw8624_rtp = NULL;
+				if (aw8624->wk_lock_flag == 1) {
+					pm_relax(aw8624->dev);
+					aw8624->wk_lock_flag = 0;
+				}
+				mutex_unlock(&aw8624->lock);
+				return;
 			}
-			mutex_unlock(&aw8624->lock);
-			return;
+			aw8624_rtp = vmalloc(aw8624->ram.base_addr + sizeof(int));
+			if (!aw8624_rtp) {
+				if (aw8624->wk_lock_flag == 1) {
+					pm_relax(aw8624->dev);
+					aw8624->wk_lock_flag = 0;
+				}
+				mutex_unlock(&aw8624->lock);
+				return;
+			}
+			aw8624_rtp->len = aw8624->ram.base_addr;
 		}
-		aw8624_rtp->len = rtp_file->size;
-		pr_info("%s: rtp file [%s] size = %d\n", __func__,
-			aw8624_rtp_name[aw8624->rtp_file_num], aw8624_rtp->len);
-		memcpy(aw8624_rtp->data, rtp_file->data, rtp_file->size);
-		release_firmware(rtp_file);
 
 		aw8624->rtp_init = 1;
 
@@ -1541,6 +1598,10 @@ static void aw8624_rtp_work_routine(struct work_struct *work)
 		}
 		aw8624->rtp_cnt = 0;
 		aw8624->rtp_init = 0;
+		if (aw8624->is_custom_wave == 1) {
+			rb_force_exit();
+			aw8624->is_custom_wave = 0;
+		}
 	}
 	mutex_unlock(&aw8624->lock);
 }
@@ -1970,6 +2031,7 @@ static long aw8624_file_unlocked_ioctl(struct file *file, unsigned int cmd,
 
 	if (_IOC_TYPE(cmd) != AW8624_HAPTIC_IOCTL_MAGIC) {
 		dev_err(aw8624->dev, "%s: cmd magic err\n", __func__);
+		mutex_unlock(&aw8624->lock);
 		return -EINVAL;
 	}
 
@@ -2397,27 +2459,47 @@ static irqreturn_t aw8624_irq(int irq, void *data)
 					mutex_unlock(&aw8624->rtp_lock);
 					break;
 				}
-				if ((aw8624_rtp->len - aw8624->rtp_cnt) <
-				    (aw8624->ram.base_addr >> 2)) {
-					buf_len =
-					    aw8624_rtp->len - aw8624->rtp_cnt;
+				if (aw8624->is_custom_wave == 1) {
+					unsigned int period_size =
+						aw8624->ram.base_addr >> 2;
+					buf_len = read_rb(aw8624_rtp->data,
+							  period_size);
+					if (buf_len > 0)
+						aw8624_i2c_writes(
+							aw8624,
+							AW8624_REG_RTP_DATA,
+							aw8624_rtp->data,
+							buf_len);
+					if (buf_len < period_size) {
+						aw8624_haptic_set_rtp_aei(aw8624, false);
+						aw8624->rtp_cnt = 0;
+						aw8624->rtp_init = 0;
+						mutex_unlock(&aw8624->rtp_lock);
+						break;
+					}
 				} else {
-					buf_len = (aw8624->ram.base_addr >> 2);
-				}
-				aw8624_i2c_writes(aw8624, AW8624_REG_RTP_DATA,
-						  &aw8624_rtp->data[aw8624->
-								    rtp_cnt],
-						  buf_len);
-				aw8624->rtp_cnt += buf_len;
-				if (aw8624->rtp_cnt == aw8624_rtp->len) {
-					pr_info("%s: rtp update complete\n",
-						__func__);
-					aw8624_haptic_set_rtp_aei(aw8624,
-								  false);
-					aw8624->rtp_cnt = 0;
-					aw8624->rtp_init = 0;
-					mutex_unlock(&aw8624->rtp_lock);
-					break;
+					if ((aw8624_rtp->len - aw8624->rtp_cnt) <
+					    (aw8624->ram.base_addr >> 2)) {
+						buf_len =
+						    aw8624_rtp->len - aw8624->rtp_cnt;
+					} else {
+						buf_len = (aw8624->ram.base_addr >> 2);
+					}
+					aw8624_i2c_writes(aw8624, AW8624_REG_RTP_DATA,
+							  &aw8624_rtp->data[aw8624->
+									    rtp_cnt],
+							  buf_len);
+					aw8624->rtp_cnt += buf_len;
+					if (aw8624->rtp_cnt == aw8624_rtp->len) {
+						pr_info("%s: rtp update complete\n",
+							__func__);
+						aw8624_haptic_set_rtp_aei(aw8624,
+									  false);
+						aw8624->rtp_cnt = 0;
+						aw8624->rtp_init = 0;
+						mutex_unlock(&aw8624->rtp_lock);
+						break;
+					}
 				}
 				mutex_unlock(&aw8624->rtp_lock);
 			}
@@ -2846,6 +2928,7 @@ static int aw8624_haptics_upload_effect(struct input_dev *dev,
 			return 0;
 		}
 
+		aw8624->is_custom_wave = 0;
 		if (aw8624->effect_id < aw8624->info.effect_id_boundary) {
 			aw8624->activate_mode = AW8624_HAPTIC_ACTIVATE_RAM_MODE;
 			pr_debug
@@ -2870,6 +2953,13 @@ static int aw8624_haptics_upload_effect(struct input_dev *dev,
 			data[2] = aw8624->info.rtp_time[aw8624->effect_id];	/*millisecond data */
 			pr_debug("%s: data[1] = %d data[2] = %d\n", __func__,
 				 data[1], data[2]);
+		}
+		if (aw8624->effect_id == aw8624->custom_wave_id) {
+			aw8624->activate_mode = AW8624_HAPTIC_ACTIVATE_RTP_MODE;
+			data[1] = 30;
+			data[2] = 0;
+			aw8624->is_custom_wave = 1;
+			rb_init();
 		}
 
 		if (copy_to_user(effect->u.periodic.custom_data, data,
@@ -2927,6 +3017,8 @@ static int aw8624_haptics_playback(struct input_dev *dev, int effect_id,
 		//if we are in the play mode, force to exit
 		if (val == 0) {
 			atomic_set(&aw8624->exit_in_rtp_loop, 1);
+			if (aw8624->is_custom_wave == 1)
+				rb_force_exit();
 		}
 	} else {
 		/*other mode */
@@ -2945,6 +3037,10 @@ static int aw8624_haptics_erase(struct input_dev *dev, int effect_id)
 		return 0;
 
 	pr_debug("%s: enter\n", __func__);
+	if (aw8624->is_custom_wave == 1) {
+		rb_force_exit();
+		aw8624->is_custom_wave = 0;
+	}
 	aw8624->effect_type = 0;
 	aw8624->duration = 0;
 	return rc;
@@ -4128,6 +4224,56 @@ static DEVICE_ATTR(f0_save, S_IWUSR | S_IRUGO, aw8624_f0_save_show,
 static DEVICE_ATTR(osc_save, S_IWUSR | S_IRUGO, aw8624_osc_cali_show,
 		   aw8624_osc_save_store);
 
+static ssize_t aw8624_custom_wave_show(struct device *dev,
+				       struct device_attribute *attr, char *buf)
+{
+	struct aw8624 *aw8624 = dev_get_drvdata(dev);
+	ssize_t len = 0;
+
+	len += scnprintf(buf + len, PAGE_SIZE - len, "period_size=%d;",
+			 aw8624->ram.base_addr >> 2);
+	len += scnprintf(buf + len, PAGE_SIZE - len, "max_size=%d;free_size=%d;",
+			 get_rb_max_size(), get_rb_free_size());
+	len += scnprintf(buf + len, PAGE_SIZE - len, "custom_wave_id=%d;",
+			 aw8624->custom_wave_id);
+	return len;
+}
+
+static ssize_t aw8624_custom_wave_store(struct device *dev,
+					struct device_attribute *attr,
+					const char *buf, size_t count)
+{
+	struct aw8624 *aw8624 = dev_get_drvdata(dev);
+	unsigned long period_size;
+	unsigned long buf_len;
+	unsigned long offset = 0;
+	int ret;
+
+	period_size = aw8624->ram.base_addr >> 2;
+	if (!period_size)
+		return -EINVAL;
+
+	if ((count % period_size) || (count < period_size))
+		rb_end();
+
+	while (count > 0) {
+		buf_len = MIN(count, period_size);
+		ret = write_rb(buf + offset, buf_len);
+		if (ret < 0)
+			goto exit;
+		count -= buf_len;
+		offset += buf_len;
+		wake_up_interruptible(&aw8624->stop_wait_q);
+	}
+	ret = offset;
+exit:
+	wake_up_interruptible(&aw8624->stop_wait_q);
+	return ret;
+}
+
+static DEVICE_ATTR(custom_wave, S_IWUSR | S_IRUGO, aw8624_custom_wave_show,
+		   aw8624_custom_wave_store);
+
 static struct attribute *aw8624_vibrator_attributes[] = {
 	&dev_attr_effect_id.attr,
 	&dev_attr_reg.attr,
@@ -4157,6 +4303,7 @@ static struct attribute *aw8624_vibrator_attributes[] = {
 	&dev_attr_osc_cali.attr,
 	&dev_attr_osc_save.attr,
 	&dev_attr_f0_save.attr,
+	&dev_attr_custom_wave.attr,
 	NULL
 };
 
@@ -4335,6 +4482,9 @@ aw8624_i2c_probe(struct i2c_client *i2c, const struct i2c_device_id *id)
 	aw8624_vibrator_init(aw8624);
 	aw8624_haptic_init(aw8624);
 	aw8624_ram_init(aw8624);
+	aw8624->custom_wave_id = aw8624->info.effect_max;
+	if (create_rb() < 0)
+		dev_err(&i2c->dev, "%s: failed to create ringbuffer\n", __func__);
 
 	ff = input_dev->ff;
 	ff->upload = aw8624_haptics_upload_effect;
@@ -4389,6 +4539,8 @@ static int aw8624_i2c_remove(struct i2c_client *i2c)
 
 	pr_info("%s: enter\n", __func__);
 
+	rb_force_exit();
+	release_rb();
 	sysfs_remove_group(&i2c->dev.kobj, &aw8624_vibrator_attribute_group);
 
 	devm_free_irq(&i2c->dev, gpio_to_irq(aw8624->irq_gpio), aw8624);
