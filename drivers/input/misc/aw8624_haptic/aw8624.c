@@ -2932,6 +2932,10 @@ static int aw8624_haptics_upload_effect(struct input_dev *dev,
 			return 0;
 		}
 
+		if (aw8624->is_custom_wave == 1) {
+			rb_force_exit();
+			wake_up_interruptible(&aw8624->stop_wait_q);
+		}
 		aw8624->is_custom_wave = 0;
 		if (aw8624->effect_id < aw8624->info.effect_id_boundary) {
 			aw8624->activate_mode = AW8624_HAPTIC_ACTIVATE_RAM_MODE;
@@ -3016,14 +3020,15 @@ static int aw8624_haptics_playback(struct input_dev *dev, int effect_id,
 	} else if (aw8624->effect_type == FF_PERIODIC &&
 		   aw8624->activate_mode == AW8624_HAPTIC_ACTIVATE_RTP_MODE) {
 		pr_debug("%s: enter  rtp_mode\n", __func__);
-		//schedule_work(&aw8624->rtp_work);
-		queue_work(aw8624->work_queue, &aw8624->rtp_work);
 		//if we are in the play mode, force to exit
 		if (val == 0) {
 			atomic_set(&aw8624->exit_in_rtp_loop, 1);
-			if (aw8624->is_custom_wave == 1)
+			if (aw8624->is_custom_wave == 1) {
 				rb_force_exit();
+				wake_up_interruptible(&aw8624->stop_wait_q);
+			}
 		}
+		queue_work(aw8624->work_queue, &aw8624->rtp_work);
 	} else {
 		/*other mode */
 	}
@@ -3043,6 +3048,7 @@ static int aw8624_haptics_erase(struct input_dev *dev, int effect_id)
 	pr_debug("%s: enter\n", __func__);
 	if (aw8624->is_custom_wave == 1) {
 		rb_force_exit();
+		wake_up_interruptible(&aw8624->stop_wait_q);
 		aw8624->is_custom_wave = 0;
 	}
 	aw8624->effect_type = 0;
@@ -4265,6 +4271,13 @@ static ssize_t aw8624_custom_wave_store(struct device *dev,
 	period_size = aw8624->ram.base_addr >> 2;
 	if (!period_size)
 		return -EINVAL;
+
+	/* Ignore stray writes (e.g. FFDevice::eos() after normal RAM effects)
+	 * when custom_wave RTP playback is not active so the ringbuffer does
+	 * not fill up and deadlock Vibrator::off() inside write_rb().
+	 */
+	if (!READ_ONCE(aw8624->is_custom_wave))
+		return count;
 
 	if ((count % period_size) || (count < period_size))
 		rb_end();

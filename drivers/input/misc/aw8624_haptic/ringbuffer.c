@@ -1,7 +1,9 @@
 #include <linux/errno.h>
+#include <linux/jiffies.h>
 #include "ringbuffer.h"
 
 #define BUFFER_SIZE (1024 * 8 + 1)
+#define RB_WRITE_TIMEOUT_MS 200
 
 struct rb {
 	char *gbuffer;
@@ -31,7 +33,7 @@ int write_rb(const char *data, int32_t size)
 	int32_t tail;
 	int32_t head;
 	int32_t part;
-	int32_t ret;
+	long ret;
 
 	if (!grb || !grb->gbuffer || !data || size <= 0)
 		return -EINVAL;
@@ -44,12 +46,17 @@ int write_rb(const char *data, int32_t size)
 	grb->aval_size = get_free_size(tail, head);
 
 	while ((grb->aval_size < size) && (!atomic_read(&grb->exit))) {
-		ret = wait_event_interruptible(grb->wait_q,
-					       atomic_read(&grb->buf_condition) == 1);
-		if (ret == -ERESTARTSYS)
-			return ret;
+		ret = wait_event_interruptible_timeout(
+			grb->wait_q,
+			(get_free_size(atomic_read(&grb->wr_index),
+				       atomic_read(&grb->rd_index)) >= size) ||
+			atomic_read(&grb->exit),
+			msecs_to_jiffies(RB_WRITE_TIMEOUT_MS));
+		if (ret < 0)
+			return (int)ret;
+		if (ret == 0)
+			return -EAGAIN;
 
-		atomic_set(&grb->buf_condition, 0);
 		tail = atomic_read(&grb->wr_index);
 		head = atomic_read(&grb->rd_index);
 		smp_rmb();
@@ -152,6 +159,7 @@ void rb_end(void)
 	if (!grb)
 		return;
 	atomic_set(&grb->eof, 1);
+	wake_up_interruptible(&grb->wait_q);
 }
 
 int rb_shoule_exit(void)
@@ -194,6 +202,7 @@ void rb_init(void)
 	atomic_set(&grb->buf_condition, 0);
 	atomic_set(&grb->exit, 0);
 	atomic_set(&grb->eof, 0);
+	grb->aval_size = BUFFER_SIZE - 1;
 }
 
 int release_rb(void)
